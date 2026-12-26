@@ -3,6 +3,46 @@
 Goal: Controller gyro turns the real game camera in any single-player game (or multiplayer without anti cheat), without mouse emulation 
 or gyro to stick.
 
+## 2026-12-26: Marvel's Avengers (Foundation): layout, and keeping the game's automatic camera from taking the gyro's turn
+
+- Steam 2.8.2.0, `avengers.exe`. With the fallback (`sottr.exe`) offsets the log showed the gyro applied, but the view never
+  turned. Offsets read from the exe as on 2026-11-20: Exploration yaw `+0x13B4`, pitch `+0x13CC`, copies `+0x13B0`/`+0x13C8`; Aim
+  `+0xBE8`/`+0xC00`, copies `+0xBE4`/`+0xBFC`. Start slot 6. Unzoomed FOV `+0x2F4`, render camera `exe+0x33DA8C0`.
+- The update is slot 4, `(this, float dt, ptr, ptr)`. The turn is written there, as in Tomb Raider (2013). `dt` is in xmm1, so
+  the hook has to type it as a float.
+- Paused, the updates stop or get `dt` 0, and a turn written then showed after resuming (45 degrees, all at once). Turns are
+  dropped while paused now (`still_is_paused`).
+- The game turns the Exploration camera by itself in two ways, both of which took the gyro's turn or added to it:
+  - A swing towards enemies in fights: off while the game clock (`exe+0x313E0BC`, ms) is below `+0x980`. Its speed is at
+    `+0x9BC` (3 floats) and coasts on for about half a second.
+  - A drift after the hero's own movement, about 100 degrees/s running sideways (`exe+0x1A85530`, called each frame from
+    `exe+0x1A6A5F0`). Its speed is at `+0xBBC` (3 floats), its flags at `+0x1680`, its timer at `+0x1684`.
+- With right-stick input `exe+0x1A6A5F0` sets `+0x980` to the clock plus a delay (`+0x984`, 1 s), zeroes all of the above and
+  skips the drift. The gyro does the same (`hold_auto_camera`) for turns faster than 3 degrees/s: slower than that is a pad
+  resting in the hands, and the automatic camera should keep working then.
+- Zeroing before the update wasn't enough for the drift: near walls it is at full speed again within the same update. About one
+  sideways run in ten turned -5 to -56 degrees for +45 sent. Its two strengths (`+0xBA4`, `+0xB9C`) are 0 during the update now
+  and put back right after it (`StrengthsOff`). 18 sideways runs since: 42.9 to 49.2 degrees for 45 sent. The rest is the
+  speed the view already had before the gyro moved.
+- A third one comes with some attacks (Winter Soldier's third light attack): the game orders a swing of up to half a turn towards
+  the next enemy, 0.6 s long. The yaw's copy and the yaw are then its start and its end, followed by its length and the time
+  elapsed (s), the wrap (-1, 0, 1) and the curve (`Blend`; read by `exe+0x125F9A0`, curves in `exe+0x1255F40`). The gyro turned
+  its end only, so the swing went on: -45 sent gave +53 once. The stick stops it where it is, once it has run for longer than
+  `+0x1414` (0 s here): so does the gyro (`stop_swing`). Left of swings that turn the view 78 to 102 degrees without input: 4 to
+  8 degrees with the gyro, up to 12 with the stick.
+- Tested in the HARM room with a virtual DualShock 4 (synthetic motion, 45 degrees each way in 1 s, not under Steam Input),
+  comparing the render camera's rotation, zoom compensation on. 11 heroes, 12 cases each (standing, attack, combo, heavy, dodge,
+  aim, R2, jump, double jump, sprint, running and turning, running sideways and turning): 121 of 132 within 10%. Aiming follows
+  the FOV (35: 24.6 of 45 degrees, 45: 32.3).
+  - 8 of the other 11 are double jumps that end in a ledge grab, a swing or hovering: another camera takes over and the
+    Exploration one starts again from an older angle. The right stick loses as much or more there (-24 of -53, 45 of 100).
+  - The other 3 were off by 4 to 8 degrees: Winter Soldier's combo, Hawkeye running sideways, Black Widow aiming.
+- Locked on, the view stays on the enemy and the gyro doesn't move it. Turning while the lock swings in doesn't break it; the
+  stick does. Paused: nothing moves, and nothing is left over after resuming. Photo mode: the gyro does nothing.
+- Known: the gyro still turns the view behind the training room's pop-ups.
+- Not tested: a physical controller, Steam Input, whole missions, cutscenes, takedowns, heroic abilities against the stick, pitch
+  in fights.
+
 ## 2026-12-25: Witchfire (UE 4.27 fork): zoom compensation stayed at x1.000
 
 - Log in play: `field of view 88.5, unzoomed 88.5 (vertical degrees), gyro x1.000` in every status line: 120 horizontal, the
