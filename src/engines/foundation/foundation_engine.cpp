@@ -210,6 +210,9 @@ struct Layout {
         size_t size;
     };
     Span auto_motion[4] = {};
+    // Exploration controller, floats: the strengths of its drift after the hero. That one starts again at full speed within
+    // an update, where the stick's input skips it: they are 0 during the update instead. 0: unused.
+    uintptr_t auto_strength[2] = {};
 };
 // The x64 games, and in the x86 build Tomb Raider (2013) (TombRaider.exe, 32-bit; MODLOG 2026-11-29): the same controller
 // classes, its slot 6 sets the angles like ROTTR's. Exploration yaw +0xD38 (radians, wrapped to [0, 2pi), decreasing to
@@ -230,7 +233,8 @@ constexpr Layout kLayoutList[] = {
     // the swing towards enemies (speed, target, smoothing), the drift after the hero's own movement (the same three), its
     // two flags and its strength.
     {L"avengers.exe", {{"exploration", 0, 1, 0x13B4, 0x13CC, 0x13B0, 0x13C8}, {"aim", 1, 2, 0xBE8, 0xC00, 0xBE4, 0xBFC}}, 6,
-     0x2F4, 0, 0x33DA8C0, 4, true, 0x980, 0x984, 0x313E0BC, {{0x9BC, 12}, {0xBBC, 12}, {0x1680, 2}, {0x1684, 4}}},
+     0x2F4, 0, 0x33DA8C0, 4, true, 0x980, 0x984, 0x313E0BC, {{0x9BC, 12}, {0xBBC, 12}, {0x1680, 2}, {0x1684, 4}},
+     {0xBA4, 0xB9C}},
 };
 #else
 constexpr Layout kLayoutList[] = {
@@ -482,29 +486,56 @@ bool queue_turn(uintptr_t c, int kind, double yaw_rad, double pitch_rad) {
 // hero running sideways (about 100 degrees/s) would stutter.
 constexpr double kSteeringRate = 3 * kPi / 180;  // radians/s
 uint32_t g_auto_off_by_gyro = 0;                 // game clock, ms; game thread only
-void hold_auto_camera(uintptr_t c, double turned, float dt) {
+bool hold_auto_camera(uintptr_t c, double turned, float dt) {
     const Layout& l = *g_layout;
     uint32_t now = 0;
     if (!l.auto_off_until || !(dt > 0) ||
         !mem::rd(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + l.game_clock, now))
-        return;
+        return false;
     if (turned >= kSteeringRate * dt) {
         uint32_t until = 0;
         float delay = 0;
-        if (!mem::rd(c + l.auto_off_until, until) || !mem::rd(c + l.auto_off_delay, delay) || !(delay > 0 && delay < 10)) return;
+        if (!mem::rd(c + l.auto_off_until, until) || !mem::rd(c + l.auto_off_delay, delay) || !(delay > 0 && delay < 10))
+            return false;
         const uint32_t off = now + uint32_t(delay * 1000);
         if (off > until) mem::guarded_store(c + l.auto_off_until, &off, sizeof off);
         g_auto_off_by_gyro = off;
     }
     const int32_t left = int32_t(g_auto_off_by_gyro - now);
-    if (left <= 0 || left > 10000) return;
+    if (left <= 0 || left > 10000) return false;
     constexpr uint8_t kZeros[12] = {};
     for (const Layout::Span& s : l.auto_motion)
         if (s.size && s.size <= sizeof kZeros) mem::guarded_store(c + s.offset, kZeros, s.size);
+    return true;
 }
 
+// While held: Layout::auto_strength at 0 for one update of the controller, then back.
+class StrengthsOff {
+public:
+    StrengthsOff(uintptr_t c, bool held) {
+        for (int i = 0; held && i < 2; ++i) {
+            const uintptr_t at = g_layout->auto_strength[i] ? c + g_layout->auto_strength[i] : 0;
+            constexpr float kOff = 0;
+            if (at && mem::rd(at, was_[i]) && was_[i] != 0 && mem::guarded_store(at, &kOff, sizeof kOff)) at_[i] = at;
+        }
+    }
+    ~StrengthsOff() {
+        for (int i = 0; i < 2; ++i) {
+            float now = 0;  // not 0: the game has set it anew
+            if (at_[i] && mem::rd(at_[i], now) && now == 0) mem::guarded_store(at_[i], &was_[i], sizeof was_[i]);
+        }
+    }
+    StrengthsOff(const StrengthsOff&) = delete;
+    StrengthsOff& operator=(const StrengthsOff&) = delete;
+
+private:
+    uintptr_t at_[2] = {};
+    float was_[2] = {};
+};
+
 // Game thread, at the start of a controller's update; dt is its time step in seconds (0: not known).
-void take_turn(uintptr_t c, float dt = 0) {
+// True while the game's automatic camera is to stay off.
+bool take_turn(uintptr_t c, float dt = 0) {
     Pending taken[kKindCount];
     int n = 0;
     {
@@ -519,7 +550,7 @@ void take_turn(uintptr_t c, float dt = 0) {
     for (int i = 0; i < n; ++i)
         if (turn(c, taken[i].kind, taken[i].yaw, taken[i].pitch) && taken[i].kind == kExplorationKind)
             turned += std::hypot(taken[i].yaw, taken[i].pitch);
-    if (g_layout->auto_off_until && is_kind(c, kExplorationKind)) hold_auto_camera(c, turned, dt);
+    return g_layout->auto_off_until && is_kind(c, kExplorationKind) && hold_auto_camera(c, turned, dt);
 }
 
 // Frame thread: a turn for one controller, queued for its update while updates run, else written now.
@@ -538,10 +569,12 @@ using UpdateFn = void* (*)(void*, float, void*, void*, void*, void*, void*, void
 UpdateFn g_update_orig[kKindCount] = {};
 template <int K>
 void* hooked_update(void* self, float dt, void* b, void* c, void* d, void* e, void* f, void* g) {
+    bool held = false;
     if (dt > 0 || !g_layout->still_is_paused) {
         sync_frame();
-        take_turn(reinterpret_cast<uintptr_t>(self), dt);
+        held = take_turn(reinterpret_cast<uintptr_t>(self), dt);
     }
+    const StrengthsOff off(reinterpret_cast<uintptr_t>(self), held);
     return g_update_orig[K](self, dt, b, c, d, e, f, g);
 }
 #else
