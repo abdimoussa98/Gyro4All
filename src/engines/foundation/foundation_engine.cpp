@@ -193,6 +193,16 @@ struct Layout {
     // The Exploration and Aim controllers' per-frame update in their vtables (0: none known). The gyro's turn is written
     // from it, on the game's thread just before the update, in step with the camera; without it, from the frame thread.
     int update_slot;
+    // The game holds its cameras still by not updating them (or with a 0 s step) and picks the angles up again after:
+    // while no update runs, report the game as paused instead of writing the turn directly, which piled up in the
+    // held camera and made the view jump on resume.
+    bool still_is_paused = false;
+    // The Exploration controller's automatic camera (it eases the yaw back to its own target in fights) stays off until
+    // the game clock reaches a time that right-stick input sets to now + a delay. The gyro sets it the same way, or
+    // each of its turns is eased back out. 0: none known.
+    uintptr_t auto_off_until = 0;  // controller: uint32, ms
+    uintptr_t auto_off_delay = 0;  // controller: float, s
+    uintptr_t game_clock = 0;      // exe: uint32, ms
 };
 // The x64 games, and in the x86 build Tomb Raider (2013) (TombRaider.exe, 32-bit; MODLOG 2026-11-29): the same controller
 // classes, its slot 6 sets the angles like ROTTR's. Exploration yaw +0xD38 (radians, wrapped to [0, 2pi), decreasing to
@@ -208,9 +218,10 @@ constexpr Layout kLayoutList[] = {
      0x324, 0, 0, 0},
     {L"rottr.exe", {{"exploration", 0, 1, 0x1020, 0x1038, 0x101C, 0x1034}, {"aim", 1, 2, 0x8E8, 0x900, 0x8E4, 0x8FC}}, 6,
      0x330, 0, 0x145CAB0, 0},
-    // Marvel's Avengers (Steam 2.8.2.0): the start function and the angle fields read from the exe; no FOV known yet.
+    // Marvel's Avengers (Steam 2.8.2.0; MODLOG 2026-12-26): the update is (this, float dt, ptr, ptr), slot 4. The render
+    // camera is a global with SOTTR's layout: 45 to 47 degrees on foot, 35 aiming, up to 68 sprinting.
     {L"avengers.exe", {{"exploration", 0, 1, 0x13B4, 0x13CC, 0x13B0, 0x13C8}, {"aim", 1, 2, 0xBE8, 0xC00, 0xBE4, 0xBFC}}, 6,
-     0, 0, 0, 0},
+     0x2F4, 0, 0x33DA8C0, 4, true, 0x980, 0x984, 0x313E0BC},
 };
 #else
 constexpr Layout kLayoutList[] = {
@@ -456,8 +467,24 @@ bool queue_turn(uintptr_t c, int kind, double yaw_rad, double pitch_rad) {
     return true;
 }
 
-// Game thread, at the start of a controller's update.
-void take_turn(uintptr_t c) {
+// Keeps the game's automatic camera off after a gyro turn, as its own right-stick input does (Layout::auto_off_until).
+// Only for a turn faster than kSteeringRate: a pad resting in the hands never stops moving, and would keep it off for good.
+constexpr double kSteeringRate = 3 * kPi / 180;  // radians/s
+void hold_auto_camera(uintptr_t c, double turned, float dt) {
+    const Layout& l = *g_layout;
+    if (!l.auto_off_until || !(dt > 0) || turned < kSteeringRate * dt) return;
+    const uintptr_t exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    uint32_t now = 0, until = 0;
+    float delay = 0;
+    if (!mem::rd(exe + l.game_clock, now) || !mem::rd(c + l.auto_off_until, until) || !mem::rd(c + l.auto_off_delay, delay) ||
+        !(delay > 0 && delay < 10))
+        return;
+    const uint32_t off = now + uint32_t(delay * 1000);
+    if (off > until) mem::guarded_store(c + l.auto_off_until, &off, sizeof off);
+}
+
+// Game thread, at the start of a controller's update; dt is its time step in seconds (0: not known).
+void take_turn(uintptr_t c, float dt = 0) {
     Pending taken[kKindCount];
     int n = 0;
     {
@@ -468,25 +495,32 @@ void take_turn(uintptr_t c) {
                 p = {};
             }
     }
-    for (int i = 0; i < n; ++i) turn(c, taken[i].kind, taken[i].yaw, taken[i].pitch);
+    for (int i = 0; i < n; ++i)
+        if (turn(c, taken[i].kind, taken[i].yaw, taken[i].pitch) && taken[i].kind == kExplorationKind)
+            hold_auto_camera(c, std::hypot(taken[i].yaw, taken[i].pitch), dt);
 }
 
 // Frame thread: a turn for one controller, queued for its update while updates run, else written now.
 bool deliver(uintptr_t c, int kind, double yaw_rad, double pitch_rad) {
     if (g_layout->update_slot && updating())
         return is_kind(c, kind) && queue_turn(c, kind, yaw_rad, pitch_rad);
+    if (g_layout->still_is_paused) return false;
     return turn(c, kind, yaw_rad, pitch_rad);
 }
 
 // The update of the Exploration and Aim controllers (kinds 0 and 1), hooked in their vtables.
 #if defined(_WIN64)
-using UpdateFn = void* (*)(void*, void*, void*, void*, void*, void*, void*, void*);
+// x64 (Marvel's Avengers): (this, float dt, ptr, ptr). dt comes in xmm1, so it must be typed as a float: as an integer
+// argument it isn't passed on, and the calls before the original would leave anything in xmm1.
+using UpdateFn = void* (*)(void*, float, void*, void*, void*, void*, void*, void*);
 UpdateFn g_update_orig[kKindCount] = {};
 template <int K>
-void* hooked_update(void* self, void* a, void* b, void* c, void* d, void* e, void* f, void* g) {
-    sync_frame();
-    take_turn(reinterpret_cast<uintptr_t>(self));
-    return g_update_orig[K](self, a, b, c, d, e, f, g);
+void* hooked_update(void* self, float dt, void* b, void* c, void* d, void* e, void* f, void* g) {
+    if (dt > 0 || !g_layout->still_is_paused) {
+        sync_frame();
+        take_turn(reinterpret_cast<uintptr_t>(self), dt);
+    }
+    return g_update_orig[K](self, dt, b, c, d, e, f, g);
 }
 #else
 // x86 (Tomb Raider (2013)): __thiscall (float dt, ptr), ret 8.
@@ -608,6 +642,7 @@ public:
     EngineFrame read_frame() override {
         follow_cameras();
         EngineFrame f;
+        f.paused = g_layout->still_is_paused && g_update_event && !updating();
         float yaw = 0, pitch = 0;
         if (camera(yaw, pitch)) {
             f.in_game = true;
