@@ -199,12 +199,17 @@ struct Layout {
     bool still_is_paused = false;
     // The Exploration controller's automatic camera (it eases the yaw back to its own target in fights) stays off until
     // the game clock reaches a time that right-stick input sets to now + a delay. The gyro sets it the same way, or
-    // each of its turns is eased back out. A swing already under way has a speed of its own, which would coast on for
-    // half a second: the stick zeroes it, and so does the gyro. 0: none known.
+    // each of its turns is eased back out. 0: none known.
     uintptr_t auto_off_until = 0;  // controller: uint32, ms
     uintptr_t auto_off_delay = 0;  // controller: float, s
-    uintptr_t auto_speed = 0;      // controller: 3 floats, the swing's speed, its target and the smoothing's state
     uintptr_t game_clock = 0;      // exe: uint32, ms
+    // What that right-stick input also zeroes in the Exploration controller: the speeds the camera is already turning by
+    // itself at, which would coast on for half a second. size 0: unused.
+    struct Span {
+        uintptr_t offset;
+        size_t size;
+    };
+    Span auto_motion[4] = {};
 };
 // The x64 games, and in the x86 build Tomb Raider (2013) (TombRaider.exe, 32-bit; MODLOG 2026-11-29): the same controller
 // classes, its slot 6 sets the angles like ROTTR's. Exploration yaw +0xD38 (radians, wrapped to [0, 2pi), decreasing to
@@ -221,9 +226,11 @@ constexpr Layout kLayoutList[] = {
     {L"rottr.exe", {{"exploration", 0, 1, 0x1020, 0x1038, 0x101C, 0x1034}, {"aim", 1, 2, 0x8E8, 0x900, 0x8E4, 0x8FC}}, 6,
      0x330, 0, 0x145CAB0, 0},
     // Marvel's Avengers (Steam 2.8.2.0; MODLOG 2026-12-26): the update is (this, float dt, ptr, ptr), slot 4. The render
-    // camera is a global with SOTTR's layout: 45 to 47 degrees on foot, 35 aiming, up to 68 sprinting.
+    // camera is a global with SOTTR's layout: 45 to 60 degrees on foot, 35 or 45 aiming, up to 68 sprinting. auto_motion:
+    // the swing towards enemies (speed, target, smoothing), the drift after the hero's own movement (the same three), its
+    // two flags and its strength.
     {L"avengers.exe", {{"exploration", 0, 1, 0x13B4, 0x13CC, 0x13B0, 0x13C8}, {"aim", 1, 2, 0xBE8, 0xC00, 0xBE4, 0xBFC}}, 6,
-     0x2F4, 0, 0x33DA8C0, 4, true, 0x980, 0x984, 0x9BC, 0x313E0BC},
+     0x2F4, 0, 0x33DA8C0, 4, true, 0x980, 0x984, 0x313E0BC, {{0x9BC, 12}, {0xBBC, 12}, {0x1680, 2}, {0x1684, 4}}},
 };
 #else
 constexpr Layout kLayoutList[] = {
@@ -483,8 +490,9 @@ void hold_auto_camera(uintptr_t c, double turned, float dt) {
         return;
     const uint32_t off = now + uint32_t(delay * 1000);
     if (off > until) mem::guarded_store(c + l.auto_off_until, &off, sizeof off);
-    constexpr float kStill[3] = {};
-    mem::guarded_store(c + l.auto_speed, kStill, sizeof kStill);
+    constexpr uint8_t kZeros[12] = {};
+    for (const Layout::Span& s : l.auto_motion)
+        if (s.size && s.size <= sizeof kZeros) mem::guarded_store(c + s.offset, kZeros, s.size);
 }
 
 // Game thread, at the start of a controller's update; dt is its time step in seconds (0: not known).
