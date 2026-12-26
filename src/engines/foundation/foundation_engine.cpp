@@ -218,6 +218,10 @@ struct Layout {
     uintptr_t swing_min = 0;
     // The same for a tilt that the game has ordered (a TiltBlend at the pitch's copy). 0: unused.
     uintptr_t tilt_min = 0;
+    // Turn every Exploration controller that updates, not only those whose copies changed lately: when the game goes over
+    // to another one (into or out of hovering), the new one stands still beside the old one, which still changes, and got
+    // no turn for up to half a second. Needs update_slot.
+    bool turn_updated = false;
 };
 // The x64 games, and in the x86 build Tomb Raider (2013) (TombRaider.exe, 32-bit; MODLOG 2026-11-29): the same controller
 // classes, its slot 6 sets the angles like ROTTR's. Exploration yaw +0xD38 (radians, wrapped to [0, 2pi), decreasing to
@@ -239,7 +243,7 @@ constexpr Layout kLayoutList[] = {
     // two flags and its timer.
     {L"avengers.exe", {{"exploration", 0, 1, 0x13B4, 0x13CC, 0x13B0, 0x13C8}, {"aim", 1, 2, 0xBE8, 0xC00, 0xBE4, 0xBFC}}, 6,
      0x2F4, 0, 0x33DA8C0, 4, true, 0x980, 0x984, 0x313E0BC, {{0x9BC, 12}, {0xBBC, 12}, {0x1680, 2}, {0x1684, 4}},
-     {0xBA4, 0xB9C}, 0x1414, 0x1418},
+     {0xBA4, 0xB9C}, 0x1414, 0x1418, true},
 };
 #else
 constexpr Layout kLayoutList[] = {
@@ -259,6 +263,28 @@ struct Candidates {
     std::atomic<uint32_t> added{0};
 };
 Candidates g_candidates[kKindCount];
+
+// The Exploration controllers that update, and when each did last (Layout::turn_updated).
+struct Updated {
+    std::atomic<uintptr_t> obj{0};
+    std::atomic<ULONGLONG> at{0};
+};
+constexpr int kMaxUpdated = 8;
+Updated g_updated[kMaxUpdated];
+
+// Game thread. A new controller takes the place of the one that updated longest ago.
+void note_update(uintptr_t c) {
+    Updated* slot = &g_updated[0];
+    for (Updated& u : g_updated) {
+        if (u.obj.load(std::memory_order_relaxed) == c) {
+            slot = &u;
+            break;
+        }
+        if (u.at.load(std::memory_order_relaxed) < slot->at.load(std::memory_order_relaxed)) slot = &u;
+    }
+    slot->obj.store(c, std::memory_order_release);
+    slot->at.store(GetTickCount64(), std::memory_order_release);
+}
 
 // The kind slot 7 ran for last (-1: none yet), the object it ran on, and when.
 std::atomic<int> g_activated_kind{-1};
@@ -648,6 +674,8 @@ template <int K>
 void* hooked_update(void* self, float dt, void* b, void* c, void* d, void* e, void* f, void* g) {
     bool held = false;
     if (dt > 0 || !g_layout->still_is_paused) {
+        // Before the frame, so that a new controller takes this frame's turn.
+        if (K == kExplorationKind && g_layout->turn_updated) note_update(reinterpret_cast<uintptr_t>(self));
         sync_frame();
         held = take_turn(reinterpret_cast<uintptr_t>(self), dt);
     }
@@ -684,11 +712,20 @@ void hook_updates() {
 // (jitter: half the gyro's turn on each). All of them are turned. With none changed lately (a still camera: after a load
 // the game may also have changed another one once, ROTTR), an Exploration turn goes to every known one, as before the
 // first pick: the one in use rebuilds its copies from it and is the only one turned from the next frame. An Aim turn
-// then goes to the one in use only.
+// then goes to the one in use only. With Layout::turn_updated the Exploration controllers that update are known, and
+// those are turned.
 constexpr ULONGLONG kLiveMs = 200;
 bool turn_live(int kind, double yaw_rad, double pitch_rad) {
     const ULONGLONG now = GetTickCount64();
     bool any = false;
+    if (kind == kExplorationKind && g_layout->turn_updated) {
+        for (const Updated& u : g_updated) {
+            const uintptr_t c = u.obj.load(std::memory_order_acquire);
+            if (c && now - u.at.load(std::memory_order_acquire) <= kLiveMs)
+                any = deliver(c, kind, yaw_rad, pitch_rad) || any;
+        }
+        if (any) return true;
+    }
     for (const Seen& s : g_seen[kind])
         if (s.obj && s.changed && now - s.changed <= kLiveMs) any = deliver(s.obj, kind, yaw_rad, pitch_rad) || any;
     if (any || kind != kExplorationKind) return any;
