@@ -208,6 +208,9 @@ constexpr Layout kLayoutList[] = {
      0x324, 0, 0, 0},
     {L"rottr.exe", {{"exploration", 0, 1, 0x1020, 0x1038, 0x101C, 0x1034}, {"aim", 1, 2, 0x8E8, 0x900, 0x8E4, 0x8FC}}, 6,
      0x330, 0, 0x145CAB0, 0},
+    // Marvel's Avengers (Steam 2.8.2.0): the start function and the angle fields read from the exe; no FOV known yet.
+    {L"avengers.exe", {{"exploration", 0, 1, 0x13B4, 0x13CC, 0x13B0, 0x13C8}, {"aim", 1, 2, 0xBE8, 0xC00, 0xBE4, 0xBFC}}, 6,
+     0, 0, 0, 0},
 };
 #else
 constexpr Layout kLayoutList[] = {
