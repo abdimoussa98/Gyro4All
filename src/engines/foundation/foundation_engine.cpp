@@ -478,18 +478,26 @@ bool queue_turn(uintptr_t c, int kind, double yaw_rad, double pitch_rad) {
 
 // Keeps the game's automatic camera off after a gyro turn, as its own right-stick input does (Layout::auto_off_until).
 // Only for a turn faster than kSteeringRate: a pad resting in the hands never stops moving, and would keep it off for good.
+// auto_motion is zeroed for the whole delay, not only while turning: a hand moves around that rate, and the drift after a
+// hero running sideways (about 100 degrees/s) would stutter.
 constexpr double kSteeringRate = 3 * kPi / 180;  // radians/s
+uint32_t g_auto_off_by_gyro = 0;                 // game clock, ms; game thread only
 void hold_auto_camera(uintptr_t c, double turned, float dt) {
     const Layout& l = *g_layout;
-    if (!l.auto_off_until || !(dt > 0) || turned < kSteeringRate * dt) return;
-    const uintptr_t exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    uint32_t now = 0, until = 0;
-    float delay = 0;
-    if (!mem::rd(exe + l.game_clock, now) || !mem::rd(c + l.auto_off_until, until) || !mem::rd(c + l.auto_off_delay, delay) ||
-        !(delay > 0 && delay < 10))
+    uint32_t now = 0;
+    if (!l.auto_off_until || !(dt > 0) ||
+        !mem::rd(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + l.game_clock, now))
         return;
-    const uint32_t off = now + uint32_t(delay * 1000);
-    if (off > until) mem::guarded_store(c + l.auto_off_until, &off, sizeof off);
+    if (turned >= kSteeringRate * dt) {
+        uint32_t until = 0;
+        float delay = 0;
+        if (!mem::rd(c + l.auto_off_until, until) || !mem::rd(c + l.auto_off_delay, delay) || !(delay > 0 && delay < 10)) return;
+        const uint32_t off = now + uint32_t(delay * 1000);
+        if (off > until) mem::guarded_store(c + l.auto_off_until, &off, sizeof off);
+        g_auto_off_by_gyro = off;
+    }
+    const int32_t left = int32_t(g_auto_off_by_gyro - now);
+    if (left <= 0 || left > 10000) return;
     constexpr uint8_t kZeros[12] = {};
     for (const Layout::Span& s : l.auto_motion)
         if (s.size && s.size <= sizeof kZeros) mem::guarded_store(c + s.offset, kZeros, s.size);
@@ -507,9 +515,11 @@ void take_turn(uintptr_t c, float dt = 0) {
                 p = {};
             }
     }
+    double turned = 0;  // of the Exploration controller
     for (int i = 0; i < n; ++i)
         if (turn(c, taken[i].kind, taken[i].yaw, taken[i].pitch) && taken[i].kind == kExplorationKind)
-            hold_auto_camera(c, std::hypot(taken[i].yaw, taken[i].pitch), dt);
+            turned += std::hypot(taken[i].yaw, taken[i].pitch);
+    if (g_layout->auto_off_until && is_kind(c, kExplorationKind)) hold_auto_camera(c, turned, dt);
 }
 
 // Frame thread: a turn for one controller, queued for its update while updates run, else written now.
