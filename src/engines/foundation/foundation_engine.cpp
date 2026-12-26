@@ -216,6 +216,8 @@ struct Layout {
     // Exploration controller, float, s: how long a swing that the game has ordered (a Blend at the yaw's copy) runs before
     // the stick may stop it. 0: unused.
     uintptr_t swing_min = 0;
+    // The same for a tilt that the game has ordered (a TiltBlend at the pitch's copy). 0: unused.
+    uintptr_t tilt_min = 0;
 };
 // The x64 games, and in the x86 build Tomb Raider (2013) (TombRaider.exe, 32-bit; MODLOG 2026-11-29): the same controller
 // classes, its slot 6 sets the angles like ROTTR's. Exploration yaw +0xD38 (radians, wrapped to [0, 2pi), decreasing to
@@ -237,7 +239,7 @@ constexpr Layout kLayoutList[] = {
     // two flags and its timer.
     {L"avengers.exe", {{"exploration", 0, 1, 0x13B4, 0x13CC, 0x13B0, 0x13C8}, {"aim", 1, 2, 0xBE8, 0xC00, 0xBE4, 0xBFC}}, 6,
      0x2F4, 0, 0x33DA8C0, 4, true, 0x980, 0x984, 0x313E0BC, {{0x9BC, 12}, {0xBBC, 12}, {0x1680, 2}, {0x1684, 4}},
-     {0xBA4, 0xB9C}, 0x1414},
+     {0xBA4, 0xB9C}, 0x1414, 0x1418},
 };
 #else
 constexpr Layout kLayoutList[] = {
@@ -520,17 +522,19 @@ struct Blend {
     int32_t wrap;           // `to` is a full turn away: -1 below, 1 above
     int32_t curve;
 };
-double blend_value(const Blend& b) {
-    const double t = b.elapsed / b.length;
+double eased(double t, int32_t curve) {
     double x = t;
-    switch (b.curve) {
+    switch (curve) {
         case 1: x = 1 - std::cos(t * kPi / 2); break;
         case 2: x = std::sin(t * kPi / 2); break;
         case 3: x = (1 - std::cos(t * kPi)) / 2; break;
         case 4: x = t * (3 * (1 - t) * (1 - t) * 0.8 + 3 * (1 - t) * t * 0.9 + t * t); break;
         default: break;
     }
-    return b.from + (b.to + b.wrap * 2 * kPi - b.from) * x;
+    return x;
+}
+double blend_value(const Blend& b) {
+    return b.from + (b.to + b.wrap * 2 * kPi - b.from) * eased(b.elapsed / b.length, b.curve);
 }
 
 // Stops a swing that the game has ordered where it is, as its right-stick input does (some attacks turn the view towards
@@ -548,6 +552,31 @@ void stop_swing(uintptr_t c) {
     const Blend rest{float(yaw), float(yaw), 1, 1, 0, b.curve};
     constexpr float kNever = 9999;  // what the game writes
     if (mem::guarded_store(at, &rest, sizeof rest)) mem::guarded_store(c + l.swing_min, &kNever, sizeof kNever);
+}
+
+// The pitch's, laid out differently. At rest done is 1, and length and rate are 0.
+struct TiltBlend {
+    float from, to;  // radians
+    int32_t curve;
+    float done;          // 0 to 1
+    float length, rate;  // s, 1/s
+    uint8_t rested;
+};
+
+// The same for a tilt: landing from a jump puts the view back to the game's own angle this way.
+void stop_tilt(uintptr_t c) {
+    const Layout& l = *g_layout;
+    const uintptr_t at = c + kKinds[kExplorationKind].pitch_copy;
+    TiltBlend b;
+    float min = 0;
+    if (!l.tilt_min || !mem::rd(at, b) || !mem::rd(c + l.tilt_min, min)) return;
+    if (!(b.done >= 0 && b.done < 1 && b.done * b.length > min)) return;
+    const float pitch = float(b.from + (b.to - b.from) * eased(b.done, b.curve));
+    if (!std::isfinite(pitch)) return;
+    const TiltBlend rest{pitch, pitch, b.curve, 1, 0, 0, 1};
+    constexpr float kNever = 9999;  // what the game writes
+    if (mem::guarded_store(at, &rest, offsetof(TiltBlend, rested) + 1))
+        mem::guarded_store(c + l.tilt_min, &kNever, sizeof kNever);
 }
 
 // While held: Layout::auto_strength at 0 for one update of the controller, then back.
@@ -587,10 +616,14 @@ bool take_turn(uintptr_t c, float dt = 0) {
                 p = {};
             }
     }
-    double wanted = 0, turned = 0;  // of the Exploration controller
+    double wanted = 0, tilted = 0, turned = 0;  // of the Exploration controller
     for (int i = 0; i < n; ++i)
-        if (taken[i].kind == kExplorationKind) wanted += std::hypot(taken[i].yaw, taken[i].pitch);
+        if (taken[i].kind == kExplorationKind) {
+            wanted += std::hypot(taken[i].yaw, taken[i].pitch);
+            tilted += std::abs(taken[i].pitch);
+        }
     if (dt > 0 && wanted >= kSteeringRate * dt && is_kind(c, kExplorationKind)) stop_swing(c);
+    if (dt > 0 && tilted >= kSteeringRate * dt && is_kind(c, kExplorationKind)) stop_tilt(c);
     for (int i = 0; i < n; ++i)
         if (turn(c, taken[i].kind, taken[i].yaw, taken[i].pitch) && taken[i].kind == kExplorationKind)
             turned += std::hypot(taken[i].yaw, taken[i].pitch);
