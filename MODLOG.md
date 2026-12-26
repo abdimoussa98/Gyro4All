@@ -3,6 +3,69 @@
 Goal: Controller gyro turns the real game camera in any single-player game (or multiplayer without anti cheat), without mouse emulation 
 or gyro to stick.
 
+## 2026-12-26: Marvel's Avengers (Foundation): layout, and keeping the game's automatic camera from taking the gyro's turn
+
+- Steam 2.8.2.0, `avengers.exe`. With the fallback (`sottr.exe`) offsets the log showed the gyro applied, but the view never
+  turned. Offsets read from the exe as on 2026-11-20: Exploration yaw `+0x13B4`, pitch `+0x13CC`, copies `+0x13B0`/`+0x13C8`; Aim
+  `+0xBE8`/`+0xC00`, copies `+0xBE4`/`+0xBFC`. Start slot 6. Unzoomed FOV `+0x2F4`, render camera `exe+0x33DA8C0`.
+- The update is slot 4, `(this, float dt, ptr, ptr)`. The turn is written there, as in Tomb Raider (2013). `dt` is in xmm1, so
+  the hook has to type it as a float.
+- Paused, the updates stop or get `dt` 0, and a turn written then showed after resuming (45 degrees, all at once). Turns are
+  dropped while paused now (`still_is_paused`).
+- The game turns the Exploration camera by itself in two ways, both of which took the gyro's turn or added to it:
+  - A swing towards enemies in fights: off while the game clock (`exe+0x313E0BC`, ms) is below `+0x980`. Its speed is at
+    `+0x9BC` (3 floats) and coasts on for about half a second.
+  - A drift after the hero's own movement, about 100 degrees/s running sideways (`exe+0x1A85530`, called each frame from
+    `exe+0x1A6A5F0`). Its speed is at `+0xBBC` (3 floats), its flags at `+0x1680`, its timer at `+0x1684`.
+- With right-stick input `exe+0x1A6A5F0` sets `+0x980` to the clock plus a delay (`+0x984`, 1 s), zeroes all of the above and
+  skips the drift. The gyro does the same (`hold_auto_camera`) for turns faster than 3 degrees/s: slower than that is a pad
+  resting in the hands, and the automatic camera should keep working then.
+- Zeroing before the update wasn't enough for the drift: near walls it is at full speed again within the same update. About one
+  sideways run in ten turned -5 to -56 degrees for +45 sent. Its two strengths (`+0xBA4`, `+0xB9C`) are 0 during the update now
+  and put back right after it (`StrengthsOff`). 18 sideways runs since: 42.9 to 49.2 degrees for 45 sent. The rest is the
+  speed the view already had before the gyro moved.
+- A third one comes with some attacks (Winter Soldier's third light attack): the game orders a swing of up to half a turn towards
+  the next enemy, 0.6 s long. The yaw's copy and the yaw are then its start and its end, followed by its length and the time
+  elapsed (s), the wrap (-1, 0, 1) and the curve (`Blend`; read by `exe+0x125F9A0`, curves in `exe+0x1255F40`). The gyro turned
+  its end only, so the swing went on: -45 sent gave +53 once. The stick stops it where it is, once it has run for longer than
+  `+0x1414` (0 s here): so does the gyro (`stop_swing`). Left of swings that turn the view 78 to 102 degrees without input: 4 to
+  8 degrees with the gyro, up to 12 with the stick.
+- Landing from a jump puts the pitch back to the game's own angle (about -10 degrees in the view) over 0.4 s, also as an ordered
+  movement, but laid out differently (`TiltBlend`): copy `+0x13C8` from, pitch `+0x13CC` to, curve, progress 0 to 1, length and
+  1/length, a byte that is 1 at rest. With the stick held up or down `exe+0x1A68A72` stops it where it is, once it has run for
+  longer than `+0x1418`. With the gyro it went on: up to 22 degrees in 0.4 s against a turn of 30 degrees/s. The gyro stops it now
+  (`stop_tilt`), only for turns with a pitch faster than 3 degrees/s. A tilt that ends before the landing is still lost, with
+  the stick as well.
+- Raising the aim (L2) near an enemy, the game eases the Aim yaw and pitch onto it every frame for about 0.23 s. The gyro's turn
+  is lost during that time (up to 12 of 45 degrees) and complete after it. The stick, held while L2 goes down, skips this aim
+  assist. Left as it is: with the stick's rule, a hand moving a little would always switch the aim assist off.
+- Going into or out of hovering (Thor: every second double jump) the game goes over to another Exploration controller. It stands
+  still beside the old one, whose copies still change, so only the old one was turned: 22 of 45 degrees lost in the first half
+  second, none with the stick. Every Exploration controller that updates is turned now (`turn_updated`), from its first update.
+  Thor's double jumps since: 12 of 12 within 10%, hovering and flying too.
+- Tested in the HARM room with a virtual DualShock 4 (synthetic motion, 45 degrees each way in 1 s, not under Steam Input),
+  comparing the render camera's rotation. 11 heroes, 12 cases each (standing, attack, combo, heavy, dodge, aim, R2, jump, double
+  jump, sprint, running and turning, running sideways and turning), zoom compensation off: 121 of 132 within 10%.
+  - Double jumps: 9 of 11 (3 of 11 before `turn_updated`). Black Widow and Kate Bishop missed; not traced.
+  - Combos: 6 of 11 (10 of 11 before). The misses follow a swing ordered by the game, 4 to 6 degrees, Winter Soldier 24. Repeated
+    12 times with Winter Soldier, mean error of the turn after the swing: 17 and 12 degrees with this build, 10 with the one
+    before, 16 with the stick. A small effect of `turn_updated` isn't ruled out.
+  - Abilities, hovering and flying: 60 of 66. Up and down (15 degrees; standing, combo, aiming, running, sideways): 50 of 55.
+- Zoom compensation on (Thor, Hawkeye, Winter Soldier): 34 of 36, the misses are double jumps. Aiming follows the FOV (35: 24.6
+  of 45 degrees, 38: 27, 45: 32).
+- Thor, about 30 fps: 11 of 11 valid cases, about 280 fps: 12 of 12.
+- In a mission (Iron Man): fights 15 of 15 in the longest one, a takedown, after being downed and after the mission's restart.
+  Moving during loading and the opening cutscene left nothing over. The mission wasn't completed and no boss was met.
+- Abilities where the stick loses its turn as well: Winter Soldier's, Iron Man's R1 and Hulkbuster, Mighty Thor's L1 and
+  ultimate, Kate Bishop's and Black Panther's ultimates, Thor's L1 and ultimate.
+- Known: Thor's R1 takes the gyro's turn for about its first second (4 of 4 times it fired). The Exploration controller updates
+  meanwhile, but its yaw doesn't change. The stick kept its turn both times that R1 was seen to fire. Cause not
+  found: it rarely fires in the training room.
+- Locked on, the view stays on the enemy and the gyro doesn't move it. Turning while the lock swings in doesn't break it; the
+  stick does. Paused: nothing moves, and nothing is left over after resuming. Photo mode: the gyro does nothing. Behind the
+  training room's pop-ups the gyro still turns the view.
+- Not tested: a physical controller, Steam Input, a mission to its end, bosses, and the other Foundation games with this build.
+
 ## 2026-12-25: Witchfire (UE 4.27 fork): zoom compensation stayed at x1.000
 
 - Log in play: `field of view 88.5, unzoomed 88.5 (vertical degrees), gyro x1.000` in every status line: 120 horizontal, the

@@ -90,6 +90,7 @@
 | Luto | ✅ Works | Unreal Engine 5.5.4 | x64 | |
 | Mafia: Definitive Edition | ✅ Works (tested on the GOG version) | Fusion | x64 | Install next to `mafiadefinitiveedition.exe` in the game's main folder. Gyro on foot; off while driving. |
 | Mafia II: Definitive Edition | ✅ Works (tested on the Steam version and GOG) | Illusion | x64 | Install in `pc`, next to `Mafia II Definitive Edition.exe`. Gyro on foot and in cover; off in cars. |
+| Marvel's Avengers | ✅ Works (tested on the Steam version) | Foundation | x64 | Install next to `Avengers.exe` in the game's main folder. |
 | Marvel's Guardians of the Galaxy | ✅ Works (tested on the Epic version) | Dawn | x64 | Install in `retail`, next to `gotg.exe`. Needs renaming `msvcp140.dll` to `msvcp140.dll.bak`|
 | Marvel's Spider-Man Remastered | ✅ Works (tested on the Steam version) | Insomniac | x64 | Install next to `Spider-Man.exe` in the game's main folder. Only the latest game version is supported. |
 | Marvel's Spider-Man: Miles Morales | ✅ Works (tested on the Steam version) | Insomniac | x64 | Install next to `MilesMorales.exe` in the game's main folder. Only the latest game version is supported. |

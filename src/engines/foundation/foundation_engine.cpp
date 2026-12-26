@@ -193,6 +193,35 @@ struct Layout {
     // The Exploration and Aim controllers' per-frame update in their vtables (0: none known). The gyro's turn is written
     // from it, on the game's thread just before the update, in step with the camera; without it, from the frame thread.
     int update_slot;
+    // The game holds its cameras still by not updating them (or with a 0 s step) and picks the angles up again after:
+    // while no update runs, report the game as paused instead of writing the turn directly, which piled up in the
+    // held camera and made the view jump on resume.
+    bool still_is_paused = false;
+    // The Exploration controller's automatic camera (it eases the yaw back to its own target in fights) stays off until
+    // the game clock reaches a time that right-stick input sets to now + a delay. The gyro sets it the same way, or
+    // each of its turns is eased back out. 0: none known.
+    uintptr_t auto_off_until = 0;  // controller: uint32, ms
+    uintptr_t auto_off_delay = 0;  // controller: float, s
+    uintptr_t game_clock = 0;      // exe: uint32, ms
+    // What that right-stick input also zeroes in the Exploration controller: the speeds the camera is already turning by
+    // itself at, which would coast on for half a second. size 0: unused.
+    struct Span {
+        uintptr_t offset;
+        size_t size;
+    };
+    Span auto_motion[4] = {};
+    // Exploration controller, floats: the strengths of its drift after the hero. That one starts again at full speed within
+    // an update, where the stick's input skips it: they are 0 during the update instead. 0: unused.
+    uintptr_t auto_strength[2] = {};
+    // Exploration controller, float, s: how long a swing that the game has ordered (a Blend at the yaw's copy) runs before
+    // the stick may stop it. 0: unused.
+    uintptr_t swing_min = 0;
+    // The same for a tilt that the game has ordered (a TiltBlend at the pitch's copy). 0: unused.
+    uintptr_t tilt_min = 0;
+    // Turn every Exploration controller that updates, not only those whose copies changed lately: when the game goes over
+    // to another one (into or out of hovering), the new one stands still beside the old one, which still changes, and got
+    // no turn for up to half a second. Needs update_slot.
+    bool turn_updated = false;
 };
 // The x64 games, and in the x86 build Tomb Raider (2013) (TombRaider.exe, 32-bit; MODLOG 2026-11-29): the same controller
 // classes, its slot 6 sets the angles like ROTTR's. Exploration yaw +0xD38 (radians, wrapped to [0, 2pi), decreasing to
@@ -208,6 +237,13 @@ constexpr Layout kLayoutList[] = {
      0x324, 0, 0, 0},
     {L"rottr.exe", {{"exploration", 0, 1, 0x1020, 0x1038, 0x101C, 0x1034}, {"aim", 1, 2, 0x8E8, 0x900, 0x8E4, 0x8FC}}, 6,
      0x330, 0, 0x145CAB0, 0},
+    // Marvel's Avengers (Steam 2.8.2.0; MODLOG 2026-12-26): the update is (this, float dt, ptr, ptr), slot 4. The render
+    // camera is a global with SOTTR's layout: 45 to 60 degrees on foot, 35 or 45 aiming, up to 68 sprinting. auto_motion:
+    // the swing towards enemies (speed, target, smoothing), the drift after the hero's own movement (the same three), its
+    // two flags and its timer.
+    {L"avengers.exe", {{"exploration", 0, 1, 0x13B4, 0x13CC, 0x13B0, 0x13C8}, {"aim", 1, 2, 0xBE8, 0xC00, 0xBE4, 0xBFC}}, 6,
+     0x2F4, 0, 0x33DA8C0, 4, true, 0x980, 0x984, 0x313E0BC, {{0x9BC, 12}, {0xBBC, 12}, {0x1680, 2}, {0x1684, 4}},
+     {0xBA4, 0xB9C}, 0x1414, 0x1418, true},
 };
 #else
 constexpr Layout kLayoutList[] = {
@@ -227,6 +263,28 @@ struct Candidates {
     std::atomic<uint32_t> added{0};
 };
 Candidates g_candidates[kKindCount];
+
+// The Exploration controllers that update, and when each did last (Layout::turn_updated).
+struct Updated {
+    std::atomic<uintptr_t> obj{0};
+    std::atomic<ULONGLONG> at{0};
+};
+constexpr int kMaxUpdated = 8;
+Updated g_updated[kMaxUpdated];
+
+// Game thread. A new controller takes the place of the one that updated longest ago.
+void note_update(uintptr_t c) {
+    Updated* slot = &g_updated[0];
+    for (Updated& u : g_updated) {
+        if (u.obj.load(std::memory_order_relaxed) == c) {
+            slot = &u;
+            break;
+        }
+        if (u.at.load(std::memory_order_relaxed) < slot->at.load(std::memory_order_relaxed)) slot = &u;
+    }
+    slot->obj.store(c, std::memory_order_release);
+    slot->at.store(GetTickCount64(), std::memory_order_release);
+}
 
 // The kind slot 7 ran for last (-1: none yet), the object it ran on, and when.
 std::atomic<int> g_activated_kind{-1};
@@ -453,8 +511,127 @@ bool queue_turn(uintptr_t c, int kind, double yaw_rad, double pitch_rad) {
     return true;
 }
 
-// Game thread, at the start of a controller's update.
-void take_turn(uintptr_t c) {
+// Keeps the game's automatic camera off after a gyro turn, as its own right-stick input does (Layout::auto_off_until).
+// Only for a turn faster than kSteeringRate: a pad resting in the hands never stops moving, and would keep it off for good.
+// auto_motion is zeroed for the whole delay, not only while turning: a hand moves around that rate, and the drift after a
+// hero running sideways (about 100 degrees/s) would stutter.
+constexpr double kSteeringRate = 3 * kPi / 180;  // radians/s
+uint32_t g_auto_off_by_gyro = 0;                 // game clock, ms; game thread only
+bool hold_auto_camera(uintptr_t c, double turned, float dt) {
+    const Layout& l = *g_layout;
+    uint32_t now = 0;
+    if (!l.auto_off_until || !(dt > 0) ||
+        !mem::rd(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) + l.game_clock, now))
+        return false;
+    if (turned >= kSteeringRate * dt) {
+        uint32_t until = 0;
+        float delay = 0;
+        if (!mem::rd(c + l.auto_off_until, until) || !mem::rd(c + l.auto_off_delay, delay) || !(delay > 0 && delay < 10))
+            return false;
+        const uint32_t off = now + uint32_t(delay * 1000);
+        if (off > until) mem::guarded_store(c + l.auto_off_until, &off, sizeof off);
+        g_auto_off_by_gyro = off;
+    }
+    const int32_t left = int32_t(g_auto_off_by_gyro - now);
+    if (left <= 0 || left > 10000) return false;
+    constexpr uint8_t kZeros[12] = {};
+    for (const Layout::Span& s : l.auto_motion)
+        if (s.size && s.size <= sizeof kZeros) mem::guarded_store(c + s.offset, kZeros, s.size);
+    return true;
+}
+
+// An angle on its way from one value to another over a time, as the game stores it. At rest both values are the same and
+// length and elapsed are 1.
+struct Blend {
+    float from, to;         // radians
+    float length, elapsed;  // s
+    int32_t wrap;           // `to` is a full turn away: -1 below, 1 above
+    int32_t curve;
+};
+double eased(double t, int32_t curve) {
+    double x = t;
+    switch (curve) {
+        case 1: x = 1 - std::cos(t * kPi / 2); break;
+        case 2: x = std::sin(t * kPi / 2); break;
+        case 3: x = (1 - std::cos(t * kPi)) / 2; break;
+        case 4: x = t * (3 * (1 - t) * (1 - t) * 0.8 + 3 * (1 - t) * t * 0.9 + t * t); break;
+        default: break;
+    }
+    return x;
+}
+double blend_value(const Blend& b) {
+    return b.from + (b.to + b.wrap * 2 * kPi - b.from) * eased(b.elapsed / b.length, b.curve);
+}
+
+// Stops a swing that the game has ordered where it is, as its right-stick input does (some attacks turn the view towards
+// the next enemy this way, by up to half a turn). The turn is written after this.
+void stop_swing(uintptr_t c) {
+    const Layout& l = *g_layout;
+    const uintptr_t at = c + kKinds[kExplorationKind].yaw_copy;
+    Blend b;
+    float min = 0;
+    if (!l.swing_min || !mem::rd(at, b) || !mem::rd(c + l.swing_min, min)) return;
+    if (!(b.length > b.elapsed && b.elapsed > min && b.elapsed > 0) || b.wrap < -1 || b.wrap > 1) return;
+    double yaw = std::fmod(blend_value(b), 2 * kPi);
+    if (!std::isfinite(yaw)) return;
+    if (yaw < 0) yaw += 2 * kPi;
+    const Blend rest{float(yaw), float(yaw), 1, 1, 0, b.curve};
+    constexpr float kNever = 9999;  // what the game writes
+    if (mem::guarded_store(at, &rest, sizeof rest)) mem::guarded_store(c + l.swing_min, &kNever, sizeof kNever);
+}
+
+// The pitch's, laid out differently. At rest done is 1, and length and rate are 0.
+struct TiltBlend {
+    float from, to;  // radians
+    int32_t curve;
+    float done;          // 0 to 1
+    float length, rate;  // s, 1/s
+    uint8_t rested;
+};
+
+// The same for a tilt: landing from a jump puts the view back to the game's own angle this way.
+void stop_tilt(uintptr_t c) {
+    const Layout& l = *g_layout;
+    const uintptr_t at = c + kKinds[kExplorationKind].pitch_copy;
+    TiltBlend b;
+    float min = 0;
+    if (!l.tilt_min || !mem::rd(at, b) || !mem::rd(c + l.tilt_min, min)) return;
+    if (!(b.done >= 0 && b.done < 1 && b.done * b.length > min)) return;
+    const float pitch = float(b.from + (b.to - b.from) * eased(b.done, b.curve));
+    if (!std::isfinite(pitch)) return;
+    const TiltBlend rest{pitch, pitch, b.curve, 1, 0, 0, 1};
+    constexpr float kNever = 9999;  // what the game writes
+    if (mem::guarded_store(at, &rest, offsetof(TiltBlend, rested) + 1))
+        mem::guarded_store(c + l.tilt_min, &kNever, sizeof kNever);
+}
+
+// While held: Layout::auto_strength at 0 for one update of the controller, then back.
+class StrengthsOff {
+public:
+    StrengthsOff(uintptr_t c, bool held) {
+        for (int i = 0; held && i < 2; ++i) {
+            const uintptr_t at = g_layout->auto_strength[i] ? c + g_layout->auto_strength[i] : 0;
+            constexpr float kOff = 0;
+            if (at && mem::rd(at, was_[i]) && was_[i] != 0 && mem::guarded_store(at, &kOff, sizeof kOff)) at_[i] = at;
+        }
+    }
+    ~StrengthsOff() {
+        for (int i = 0; i < 2; ++i) {
+            float now = 0;  // not 0: the game has set it anew
+            if (at_[i] && mem::rd(at_[i], now) && now == 0) mem::guarded_store(at_[i], &was_[i], sizeof was_[i]);
+        }
+    }
+    StrengthsOff(const StrengthsOff&) = delete;
+    StrengthsOff& operator=(const StrengthsOff&) = delete;
+
+private:
+    uintptr_t at_[2] = {};
+    float was_[2] = {};
+};
+
+// Game thread, at the start of a controller's update; dt is its time step in seconds (0: not known).
+// True while the game's automatic camera is to stay off.
+bool take_turn(uintptr_t c, float dt = 0) {
     Pending taken[kKindCount];
     int n = 0;
     {
@@ -465,25 +642,45 @@ void take_turn(uintptr_t c) {
                 p = {};
             }
     }
-    for (int i = 0; i < n; ++i) turn(c, taken[i].kind, taken[i].yaw, taken[i].pitch);
+    double wanted = 0, tilted = 0, turned = 0;  // of the Exploration controller
+    for (int i = 0; i < n; ++i)
+        if (taken[i].kind == kExplorationKind) {
+            wanted += std::hypot(taken[i].yaw, taken[i].pitch);
+            tilted += std::abs(taken[i].pitch);
+        }
+    if (dt > 0 && wanted >= kSteeringRate * dt && is_kind(c, kExplorationKind)) stop_swing(c);
+    if (dt > 0 && tilted >= kSteeringRate * dt && is_kind(c, kExplorationKind)) stop_tilt(c);
+    for (int i = 0; i < n; ++i)
+        if (turn(c, taken[i].kind, taken[i].yaw, taken[i].pitch) && taken[i].kind == kExplorationKind)
+            turned += std::hypot(taken[i].yaw, taken[i].pitch);
+    return g_layout->auto_off_until && is_kind(c, kExplorationKind) && hold_auto_camera(c, turned, dt);
 }
 
 // Frame thread: a turn for one controller, queued for its update while updates run, else written now.
 bool deliver(uintptr_t c, int kind, double yaw_rad, double pitch_rad) {
     if (g_layout->update_slot && updating())
         return is_kind(c, kind) && queue_turn(c, kind, yaw_rad, pitch_rad);
+    if (g_layout->still_is_paused) return false;
     return turn(c, kind, yaw_rad, pitch_rad);
 }
 
 // The update of the Exploration and Aim controllers (kinds 0 and 1), hooked in their vtables.
 #if defined(_WIN64)
-using UpdateFn = void* (*)(void*, void*, void*, void*, void*, void*, void*, void*);
+// x64 (Marvel's Avengers): (this, float dt, ptr, ptr). dt comes in xmm1, so it must be typed as a float: as an integer
+// argument it isn't passed on, and the calls before the original would leave anything in xmm1.
+using UpdateFn = void* (*)(void*, float, void*, void*, void*, void*, void*, void*);
 UpdateFn g_update_orig[kKindCount] = {};
 template <int K>
-void* hooked_update(void* self, void* a, void* b, void* c, void* d, void* e, void* f, void* g) {
-    sync_frame();
-    take_turn(reinterpret_cast<uintptr_t>(self));
-    return g_update_orig[K](self, a, b, c, d, e, f, g);
+void* hooked_update(void* self, float dt, void* b, void* c, void* d, void* e, void* f, void* g) {
+    bool held = false;
+    if (dt > 0 || !g_layout->still_is_paused) {
+        // Before the frame, so that a new controller takes this frame's turn.
+        if (K == kExplorationKind && g_layout->turn_updated) note_update(reinterpret_cast<uintptr_t>(self));
+        sync_frame();
+        held = take_turn(reinterpret_cast<uintptr_t>(self), dt);
+    }
+    const StrengthsOff off(reinterpret_cast<uintptr_t>(self), held);
+    return g_update_orig[K](self, dt, b, c, d, e, f, g);
 }
 #else
 // x86 (Tomb Raider (2013)): __thiscall (float dt, ptr), ret 8.
@@ -515,11 +712,20 @@ void hook_updates() {
 // (jitter: half the gyro's turn on each). All of them are turned. With none changed lately (a still camera: after a load
 // the game may also have changed another one once, ROTTR), an Exploration turn goes to every known one, as before the
 // first pick: the one in use rebuilds its copies from it and is the only one turned from the next frame. An Aim turn
-// then goes to the one in use only.
+// then goes to the one in use only. With Layout::turn_updated the Exploration controllers that update are known, and
+// those are turned.
 constexpr ULONGLONG kLiveMs = 200;
 bool turn_live(int kind, double yaw_rad, double pitch_rad) {
     const ULONGLONG now = GetTickCount64();
     bool any = false;
+    if (kind == kExplorationKind && g_layout->turn_updated) {
+        for (const Updated& u : g_updated) {
+            const uintptr_t c = u.obj.load(std::memory_order_acquire);
+            if (c && now - u.at.load(std::memory_order_acquire) <= kLiveMs)
+                any = deliver(c, kind, yaw_rad, pitch_rad) || any;
+        }
+        if (any) return true;
+    }
     for (const Seen& s : g_seen[kind])
         if (s.obj && s.changed && now - s.changed <= kLiveMs) any = deliver(s.obj, kind, yaw_rad, pitch_rad) || any;
     if (any || kind != kExplorationKind) return any;
@@ -605,6 +811,7 @@ public:
     EngineFrame read_frame() override {
         follow_cameras();
         EngineFrame f;
+        f.paused = g_layout->still_is_paused && g_update_event && !updating();
         float yaw = 0, pitch = 0;
         if (camera(yaw, pitch)) {
             f.in_game = true;
