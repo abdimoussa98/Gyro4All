@@ -213,6 +213,9 @@ struct Layout {
     // Exploration controller, floats: the strengths of its drift after the hero. That one starts again at full speed within
     // an update, where the stick's input skips it: they are 0 during the update instead. 0: unused.
     uintptr_t auto_strength[2] = {};
+    // Exploration controller, float, s: how long a swing that the game has ordered (a Blend at the yaw's copy) runs before
+    // the stick may stop it. 0: unused.
+    uintptr_t swing_min = 0;
 };
 // The x64 games, and in the x86 build Tomb Raider (2013) (TombRaider.exe, 32-bit; MODLOG 2026-11-29): the same controller
 // classes, its slot 6 sets the angles like ROTTR's. Exploration yaw +0xD38 (radians, wrapped to [0, 2pi), decreasing to
@@ -231,10 +234,10 @@ constexpr Layout kLayoutList[] = {
     // Marvel's Avengers (Steam 2.8.2.0; MODLOG 2026-12-26): the update is (this, float dt, ptr, ptr), slot 4. The render
     // camera is a global with SOTTR's layout: 45 to 60 degrees on foot, 35 or 45 aiming, up to 68 sprinting. auto_motion:
     // the swing towards enemies (speed, target, smoothing), the drift after the hero's own movement (the same three), its
-    // two flags and its strength.
+    // two flags and its timer.
     {L"avengers.exe", {{"exploration", 0, 1, 0x13B4, 0x13CC, 0x13B0, 0x13C8}, {"aim", 1, 2, 0xBE8, 0xC00, 0xBE4, 0xBFC}}, 6,
      0x2F4, 0, 0x33DA8C0, 4, true, 0x980, 0x984, 0x313E0BC, {{0x9BC, 12}, {0xBBC, 12}, {0x1680, 2}, {0x1684, 4}},
-     {0xBA4, 0xB9C}},
+     {0xBA4, 0xB9C}, 0x1414},
 };
 #else
 constexpr Layout kLayoutList[] = {
@@ -509,6 +512,44 @@ bool hold_auto_camera(uintptr_t c, double turned, float dt) {
     return true;
 }
 
+// An angle on its way from one value to another over a time, as the game stores it. At rest both values are the same and
+// length and elapsed are 1.
+struct Blend {
+    float from, to;         // radians
+    float length, elapsed;  // s
+    int32_t wrap;           // `to` is a full turn away: -1 below, 1 above
+    int32_t curve;
+};
+double blend_value(const Blend& b) {
+    const double t = b.elapsed / b.length;
+    double x = t;
+    switch (b.curve) {
+        case 1: x = 1 - std::cos(t * kPi / 2); break;
+        case 2: x = std::sin(t * kPi / 2); break;
+        case 3: x = (1 - std::cos(t * kPi)) / 2; break;
+        case 4: x = t * (3 * (1 - t) * (1 - t) * 0.8 + 3 * (1 - t) * t * 0.9 + t * t); break;
+        default: break;
+    }
+    return b.from + (b.to + b.wrap * 2 * kPi - b.from) * x;
+}
+
+// Stops a swing that the game has ordered where it is, as its right-stick input does (some attacks turn the view towards
+// the next enemy this way, by up to half a turn). The turn is written after this.
+void stop_swing(uintptr_t c) {
+    const Layout& l = *g_layout;
+    const uintptr_t at = c + kKinds[kExplorationKind].yaw_copy;
+    Blend b;
+    float min = 0;
+    if (!l.swing_min || !mem::rd(at, b) || !mem::rd(c + l.swing_min, min)) return;
+    if (!(b.length > b.elapsed && b.elapsed > min && b.elapsed > 0) || b.wrap < -1 || b.wrap > 1) return;
+    double yaw = std::fmod(blend_value(b), 2 * kPi);
+    if (!std::isfinite(yaw)) return;
+    if (yaw < 0) yaw += 2 * kPi;
+    const Blend rest{float(yaw), float(yaw), 1, 1, 0, b.curve};
+    constexpr float kNever = 9999;  // what the game writes
+    if (mem::guarded_store(at, &rest, sizeof rest)) mem::guarded_store(c + l.swing_min, &kNever, sizeof kNever);
+}
+
 // While held: Layout::auto_strength at 0 for one update of the controller, then back.
 class StrengthsOff {
 public:
@@ -546,7 +587,10 @@ bool take_turn(uintptr_t c, float dt = 0) {
                 p = {};
             }
     }
-    double turned = 0;  // of the Exploration controller
+    double wanted = 0, turned = 0;  // of the Exploration controller
+    for (int i = 0; i < n; ++i)
+        if (taken[i].kind == kExplorationKind) wanted += std::hypot(taken[i].yaw, taken[i].pitch);
+    if (dt > 0 && wanted >= kSteeringRate * dt && is_kind(c, kExplorationKind)) stop_swing(c);
     for (int i = 0; i < n; ++i)
         if (turn(c, taken[i].kind, taken[i].yaw, taken[i].pitch) && taken[i].kind == kExplorationKind)
             turned += std::hypot(taken[i].yaw, taken[i].pitch);
